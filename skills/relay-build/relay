@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# relay: scratch dir, task briefs, and review packages for the relay-build skill.
+#   relay ws    PLAN            print this plan's scratch dir (.relay/<plan>/, git-excluded)
+#   relay brief PLAN N          extract the "### Task N" section to <ws>/task-N-brief.md
+#   relay diff  PLAN BASE HEAD  write commits + stat + diff to <ws>/review-<base>..<head>.diff
+# Run from inside the repo or worktree you are executing in. Each command prints a path.
+set -euo pipefail
+usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+cmd=${1:-}; plan=${2:-}
+[ -n "$cmd" ] && [ -f "$plan" ] || usage
+
+root=$(git rev-parse --show-toplevel)
+ws="$root/.relay/$(basename "${plan%.*}")"
+mkdir -p "$ws"
+excl="$(git rev-parse --path-format=absolute --git-common-dir)/info/exclude"
+mkdir -p "$(dirname "$excl")"
+grep -qxF '/.relay/' "$excl" 2>/dev/null || echo '/.relay/' >> "$excl"
+
+case $cmd in
+  ws) echo "$ws" ;;
+  brief)
+    n=${3:-}; [ -n "$n" ] || usage
+    out="$ws/task-$n-brief.md"
+    # A task heading is "#... Task <id>" where <id> has a digit (1, 6b, 2.1).
+    # Deeper headings that extend the id (Task 7a under Task 7) stay in the brief.
+    # Headings inside code fences are ignored.
+    awk -v n="$n" '
+      /^[ \t]*(```|~~~)/ { fence = !fence }
+      !fence && /^#+[ \t]+Task[ \t]+[A-Za-z0-9.]*[0-9]/ {
+        id = $0; sub(/^#+[ \t]+Task[ \t]+/, "", id)
+        match(id, /^[A-Za-z0-9.]+/); id = substr(id, 1, RLENGTH); sub(/\.+$/, "", id)
+        match($0, /^#+/); depth = RLENGTH
+        sub_task = on && depth > lvl && index(id, n) == 1 && substr(id, length(n) + 1, 1) ~ /[A-Za-z.]/
+        if (!sub_task) { on = (id == n); if (on) lvl = depth }
+      }
+      on { print }
+      END { if (fence) print "relay: warning: a code fence in the plan never closes" > "/dev/stderr" }
+    ' "$plan" > "$out"
+    [ -s "$out" ] || { rm -f "$out"; echo "relay: no 'Task $n' heading in $plan (headings must say Task, e.g. ### Task $n: ...)" >&2; exit 3; }
+    echo "$out" ;;
+  diff)
+    base=${3:-}; head=${4:-}; [ -n "$base" ] && [ -n "$head" ] || usage
+    git rev-parse -q --verify "$base^{commit}" >/dev/null || { echo "relay: bad BASE $base" >&2; exit 2; }
+    git rev-parse -q --verify "$head^{commit}" >/dev/null || { echo "relay: bad HEAD $head" >&2; exit 2; }
+    git merge-base --is-ancestor "$base" "$head" || { echo "relay: $head does not descend from $base" >&2; exit 3; }
+    [ "$(git rev-list --count "$base..$head")" -gt 0 ] || { echo "relay: empty range $base..$head" >&2; exit 3; }
+    out="$ws/review-$(git rev-parse --short "$base")..$(git rev-parse --short "$head").diff"
+    { echo "# Review package $base..$head"; echo; echo "## Commits"; git log --oneline "$base..$head"
+      echo; echo "## Files"; git diff --stat "$base..$head"
+      echo; echo "## Diff"; git diff -U10 "$base..$head"; } > "$out"
+    echo "$out" ;;
+  *) usage ;;
+esac
